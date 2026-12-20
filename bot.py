@@ -4,7 +4,6 @@ import time
 from datetime import datetime, timezone
 import requests
 
-# Tüm ağlar (istersen ekleyip çıkarabilirsin)
 CHAINS = [
     "solana",
     "base",
@@ -18,6 +17,7 @@ POLL_SECONDS = 30
 SL_RATIO = 0.95              # %5 stop-loss
 TP_RATIO = 1.50              # %50 take-profit
 CSV_FILE = "trades.csv"
+MAX_AGE_MS = int(os.getenv("MAX_AGE_SECONDS", "60")) * 1000
 
 FIELDNAMES = [
     "token_address",
@@ -35,13 +35,22 @@ FIELDNAMES = [
 ]
 
 
+def is_created_within_window(pair: dict, now_ms: int, max_age_ms: int) -> bool:
+    """Tetiklenmeden önceki pencere (varsayılan 60 sn) içinde açılan havuzları seçer."""
+    created_at = pair.get("pairCreatedAt")
+    if created_at is None:
+        return False
+    try:
+        created_ms = int(created_at)
+    except (TypeError, ValueError):
+        return False
+    age_ms = now_ms - created_ms
+    return 0 <= age_ms <= max_age_ms
+
+
 def has_dexscreener_sell_activity(pair: dict) -> bool:
-    """
-    DEX Screener API'de vergi/honeypot alanı gelmediği için yalnızca
-    en azından gerçekleşmiş satış işlemi (txns.sells > 0) olup olmadığına bakar.
-    """
     txns = pair.get("txns") or {}
-    for window in ("h24", "h6", "h1", "m5"):
+    for window in ("m5", "h1", "h6", "h24"):
         bucket = txns.get(window) or {}
         buys = int(bucket.get("buys") or 0)
         sells = int(bucket.get("sells") or 0)
@@ -51,7 +60,6 @@ def has_dexscreener_sell_activity(pair: dict) -> bool:
 
 
 def load_trades() -> dict[tuple[str, str], dict]:
-    """Mevcut trades.csv kayıtlarını korur; (chain_id, token_address) başına 1 kayıt tutar."""
     if not os.path.exists(CSV_FILE):
         return {}
 
@@ -66,11 +74,12 @@ def load_trades() -> dict[tuple[str, str], dict]:
             if not chain_id:
                 pair_addr = (row.get("pair_address") or "").strip()
                 chain_id = "base" if pair_addr.startswith("0x") else "unknown"
-                row["chain_id"] = chain_id
 
             key = (chain_id.lower(), token_addr.lower())
             if key not in trades:
-                trades[key] = {col: row.get(col, "") for col in FIELDNAMES}
+                normalized = {col: row.get(col, "") for col in FIELDNAMES}
+                normalized["chain_id"] = chain_id
+                trades[key] = normalized
     return trades
 
 
@@ -85,7 +94,7 @@ def fetch_chain_pairs(chain_id: str) -> list[dict]:
     url = f"https://api.dexscreener.com/latest/dex/search?q={chain_id}"
     resp = requests.get(url, timeout=15)
     resp.raise_for_status()
-    pairs = (resp.json().get("pairs") or [])
+    pairs = resp.json().get("pairs") or []
     return [p for p in pairs if p.get("chainId") == chain_id and p.get("priceUsd")]
 
 
@@ -95,6 +104,7 @@ def now_iso() -> str:
 
 def run_once() -> None:
     trades = load_trades()
+    now_ms = int(time.time() * 1000)
 
     for chain_id in CHAINS:
         try:
@@ -103,7 +113,6 @@ def run_once() -> None:
             print(f"[{chain_id}] Liste alınamadı: {exc}")
             continue
 
-        # Aynı turda aynı token için en yüksek likiditeli havuzu seç
         best_by_token: dict[str, dict] = {}
         for pair in pairs:
             base_token = pair.get("baseToken") or {}
@@ -128,8 +137,9 @@ def run_once() -> None:
             price = float(pair["priceUsd"])
             liquidity = float((pair.get("liquidity") or {}).get("usd") or 0.0)
 
-            # Bu token için daha önce pozisyon açıldıysa 2. pozisyon açma
             if key not in trades:
+                if not is_created_within_window(pair, now_ms, MAX_AGE_MS):
+                    continue
                 if not has_dexscreener_sell_activity(pair):
                     print(f"[{chain_id}:{symbol}] ELENDİ (Satış işlemi kaydı yok)")
                     continue
@@ -148,7 +158,7 @@ def run_once() -> None:
                     "opened_at": now_iso(),
                     "closed_at": "",
                 }
-                print(f"[{chain_id}:{symbol}] 1. POZİSYON AÇILDI")
+                print(f"[{chain_id}:{symbol}] 1. POZİSYON AÇILDI (son 60sn)")
                 continue
 
             row = trades[key]
@@ -182,5 +192,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
     main()
