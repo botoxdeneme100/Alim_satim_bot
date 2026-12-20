@@ -2,8 +2,7 @@ name: Dex Dry-Run Scanner
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
-  workflow_dispatch:
+    - cron: "*/5 * * * *"
 
 permissions:
   contents: write
@@ -23,6 +22,7 @@ jobs:
       - name: Run dry-run once
         env:
           RUN_ONCE: "1"
+          MAX_AGE_SECONDS: "60"
         run: python bot.py
 
       - name: Commit updated trades.csv
